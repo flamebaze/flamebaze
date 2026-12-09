@@ -19,7 +19,7 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     cfg.validate()?;
 
-    let db_path = cfg.data_dir.join("admin.db");
+    let db_path = cfg.data_dir.join("flamebaze.db");
     let store = AdminStore::new(&db_path)?;
 
     let admin_count = store.count_admins()?;

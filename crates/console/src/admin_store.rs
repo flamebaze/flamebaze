@@ -114,6 +114,7 @@ impl AdminStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -126,14 +127,14 @@ impl AdminStore {
         let conn = self.get_conn()?;
 
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_version (
+            "CREATE TABLE IF NOT EXISTS console_schema_version (
                 version INTEGER PRIMARY KEY,
                 applied_at TEXT NOT NULL
             );",
             [],
         )?;
 
-        let mut stmt = conn.prepare("SELECT MAX(version) FROM schema_version")?;
+        let mut stmt = conn.prepare("SELECT MAX(version) FROM console_schema_version")?;
         let current_version: Option<i64> = stmt.query_row([], |row| row.get(0)).unwrap_or(None);
         let version = current_version.unwrap_or(0);
 
@@ -168,7 +169,7 @@ impl AdminStore {
                     FOREIGN KEY(admin_id) REFERENCES admins(id) ON DELETE CASCADE
                 );
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO console_schema_version (version, applied_at)
                 VALUES (1, datetime('now'));",
             )?;
         }
@@ -183,7 +184,7 @@ impl AdminStore {
                     created_at TEXT NOT NULL
                 );
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO console_schema_version (version, applied_at)
                 VALUES (2, datetime('now'));",
             )?;
         }
@@ -203,28 +204,31 @@ impl AdminStore {
                     FOREIGN KEY(app_id) REFERENCES apps(id) ON DELETE CASCADE
                 );
 
-                CREATE TABLE IF NOT EXISTS app_users (
+                CREATE TABLE IF NOT EXISTS users (
                     uid TEXT PRIMARY KEY,
                     app_id TEXT NOT NULL,
                     email TEXT,
-                    phone TEXT,
-                    password_hash TEXT,
+                    email_verified INTEGER NOT NULL DEFAULT 0,
+                    phone_number TEXT,
                     display_name TEXT,
+                    photo_url TEXT,
                     providers TEXT NOT NULL DEFAULT '[]',
                     disabled INTEGER NOT NULL DEFAULT 0,
+                    valid_since TEXT NOT NULL DEFAULT '0',
                     created_at TEXT NOT NULL,
-                    last_sign_in_at TEXT,
-                    FOREIGN KEY(app_id) REFERENCES apps(id) ON DELETE CASCADE
+                    last_login_at TEXT,
+                    password_hash TEXT
                 );
 
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_app_email
-                    ON app_users(app_id, email) WHERE email IS NOT NULL;
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_app_phone
-                    ON app_users(app_id, phone) WHERE phone IS NOT NULL;
-                CREATE INDEX IF NOT EXISTS idx_app_users_app_created
-                    ON app_users(app_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_users_app_id ON users(app_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_app_email
+                    ON users(app_id, email) WHERE email IS NOT NULL;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_app_phone
+                    ON users(app_id, phone_number) WHERE phone_number IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_users_app_created
+                    ON users(app_id, created_at DESC);
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO console_schema_version (version, applied_at)
                 VALUES (3, datetime('now'));",
             )?;
         }
@@ -655,18 +659,18 @@ impl AdminStore {
         let (total, users) = if let Some(q) = query {
             let pattern = format!("%{}%", q);
             let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM app_users
+                "SELECT COUNT(*) FROM users
                  WHERE app_id = ?1
-                   AND (uid LIKE ?2 OR COALESCE(email, '') LIKE ?2 OR COALESCE(phone, '') LIKE ?2 OR COALESCE(display_name, '') LIKE ?2)",
+                   AND (uid LIKE ?2 OR COALESCE(email, '') LIKE ?2 OR COALESCE(phone_number, '') LIKE ?2 OR COALESCE(display_name, '') LIKE ?2)",
                 params![app_id, pattern],
                 |row| row.get(0),
             )?;
 
             let mut stmt = conn.prepare(
-                "SELECT uid, app_id, email, phone, display_name, providers, disabled, created_at, last_sign_in_at
-                 FROM app_users
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at
+                 FROM users
                  WHERE app_id = ?1
-                   AND (uid LIKE ?2 OR COALESCE(email, '') LIKE ?2 OR COALESCE(phone, '') LIKE ?2 OR COALESCE(display_name, '') LIKE ?2)
+                   AND (uid LIKE ?2 OR COALESCE(email, '') LIKE ?2 OR COALESCE(phone_number, '') LIKE ?2 OR COALESCE(display_name, '') LIKE ?2)
                  ORDER BY created_at DESC
                  LIMIT ?3 OFFSET ?4",
             )?;
@@ -681,14 +685,14 @@ impl AdminStore {
             (total as usize, list)
         } else {
             let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM app_users WHERE app_id = ?1",
+                "SELECT COUNT(*) FROM users WHERE app_id = ?1",
                 params![app_id],
                 |row| row.get(0),
             )?;
 
             let mut stmt = conn.prepare(
-                "SELECT uid, app_id, email, phone, display_name, providers, disabled, created_at, last_sign_in_at
-                 FROM app_users
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at
+                 FROM users
                  WHERE app_id = ?1
                  ORDER BY created_at DESC
                  LIMIT ?2 OFFSET ?3",
@@ -769,8 +773,8 @@ impl AdminStore {
 
         let conn = self.get_conn()?;
         conn.execute(
-            "INSERT INTO app_users (uid, app_id, email, phone, password_hash, display_name, providers, disabled, created_at, last_sign_in_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
+            "INSERT INTO users (uid, app_id, email, email_verified, phone_number, password_hash, display_name, providers, disabled, valid_since, created_at, last_login_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 0, ?8, ?8, NULL)",
             params![
                 uid,
                 app_id,
@@ -804,7 +808,7 @@ impl AdminStore {
     ) -> anyhow::Result<Option<AppUserRecord>> {
         let conn = self.get_conn()?;
         let updated = conn.execute(
-            "UPDATE app_users SET disabled = ?1 WHERE app_id = ?2 AND uid = ?3",
+            "UPDATE users SET disabled = ?1 WHERE app_id = ?2 AND uid = ?3",
             params![disabled as i64, app_id, uid],
         )?;
         if updated == 0 {
@@ -813,8 +817,8 @@ impl AdminStore {
 
         let user = conn
             .query_row(
-                "SELECT uid, app_id, email, phone, display_name, providers, disabled, created_at, last_sign_in_at
-                 FROM app_users WHERE app_id = ?1 AND uid = ?2",
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at
+                 FROM users WHERE app_id = ?1 AND uid = ?2",
                 params![app_id, uid],
                 map_app_user_row,
             )
@@ -835,7 +839,7 @@ impl AdminStore {
         let hash = Self::hash_password(pw)?;
         let conn = self.get_conn()?;
         let updated = conn.execute(
-            "UPDATE app_users SET password_hash = ?1 WHERE app_id = ?2 AND uid = ?3",
+            "UPDATE users SET password_hash = ?1 WHERE app_id = ?2 AND uid = ?3",
             params![hash, app_id, uid],
         )?;
         Ok(updated > 0)
@@ -844,7 +848,7 @@ impl AdminStore {
     pub fn delete_app_user(&self, app_id: &str, uid: &str) -> anyhow::Result<bool> {
         let conn = self.get_conn()?;
         let deleted = conn.execute(
-            "DELETE FROM app_users WHERE app_id = ?1 AND uid = ?2",
+            "DELETE FROM users WHERE app_id = ?1 AND uid = ?2",
             params![app_id, uid],
         )?;
         Ok(deleted > 0)

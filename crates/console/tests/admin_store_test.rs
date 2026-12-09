@@ -4,7 +4,7 @@ use tempfile::tempdir;
 #[test]
 fn test_admin_store_crud_and_auth() -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let db_path = dir.path().join("admin.db");
+    let db_path = dir.path().join("flamebaze.db");
     let store = AdminStore::new(&db_path)?;
 
     assert_eq!(store.count_admins()?, 0);
@@ -39,7 +39,7 @@ fn test_admin_store_crud_and_auth() -> anyhow::Result<()> {
 #[test]
 fn test_app_auth_providers_and_users_crud() -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let db_path = dir.path().join("admin.db");
+    let db_path = dir.path().join("flamebaze.db");
     let store = AdminStore::new(&db_path)?;
 
     let app = store.create_app("Demo App", Some("demo-app"))?;

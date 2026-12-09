@@ -48,7 +48,7 @@ pub fn run_cli_command(cli: &Cli, cfg: &ConsoleConfig) -> anyhow::Result<bool> {
         return Ok(false);
     }
 
-    let db_path = cfg.data_dir.join("admin.db");
+    let db_path = cfg.data_dir.join("flamebaze.db");
     ensure_writable_or_elevate(&db_path)?;
 
     let store = AdminStore::new(&db_path)?;
