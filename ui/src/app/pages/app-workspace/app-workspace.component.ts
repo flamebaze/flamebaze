@@ -21,6 +21,7 @@ import {
   ChevronRight,
 } from 'lucide-angular';
 import { AuthPanelComponent } from './auth-panel.component';
+import { StoragePanelComponent } from './storage-panel.component';
 
 interface AppRecord {
   id: string;
@@ -51,7 +52,7 @@ type SectionKey = 'overview' | 'auth' | 'flamestore' | 'storage' | 'functions' |
 @Component({
   selector: 'app-workspace',
   standalone: true,
-  imports: [CommonModule, RouterLink, LucideAngularModule, AuthPanelComponent],
+  imports: [CommonModule, RouterLink, LucideAngularModule, AuthPanelComponent, StoragePanelComponent],
   template: `
     <div class="flex h-screen w-full overflow-hidden bg-slate-950 text-slate-50">
       <!-- Firebase-like Left Sidebar -->
@@ -264,6 +265,13 @@ type SectionKey = 'overview' | 'auth' | 'flamestore' | 'storage' | 'functions' |
                 <app-auth-panel
                   [projectId]="currentApp.project_id"
                   [authUrl]="secrets()?.flamebaze?.authUrl || ''"
+                />
+              }
+              @case ('storage') {
+                <app-storage-panel
+                  [projectId]="currentApp.project_id"
+                  [storageUrl]="secrets()?.flamebaze?.storageUrl || ''"
+                  [defaultBucket]="secrets()?.storageBucket || (currentApp.project_id + '.appspot.com')"
                 />
               }
               @case ('settings') {
