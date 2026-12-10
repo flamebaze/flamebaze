@@ -9,7 +9,7 @@ use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -81,7 +81,6 @@ pub struct PhoneAuthConfig {
 #[derive(Clone)]
 pub struct AuthStore {
     conn: Arc<Mutex<Connection>>,
-    admin_db_path: PathBuf,
 }
 
 impl AuthStore {
@@ -93,17 +92,16 @@ impl AuthStore {
 
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(data_dir)?;
-        let db_path = data_dir.join("auth.db");
-        let admin_db_path = data_dir.join("admin.db");
+        let db_path = data_dir.join("flamebaze.db");
 
         let conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
-            admin_db_path,
         };
         store.run_migrations()?;
         Ok(store)
@@ -112,7 +110,7 @@ impl AuthStore {
     fn run_migrations(&self) -> anyhow::Result<()> {
         let conn = self.get_conn()?;
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_version (
+            "CREATE TABLE IF NOT EXISTS auth_schema_version (
                 version INTEGER PRIMARY KEY,
                 applied_at TEXT NOT NULL
             );",
@@ -120,7 +118,7 @@ impl AuthStore {
         )?;
 
         let version: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            .query_row("SELECT MAX(version) FROM auth_schema_version", [], |row| {
                 row.get::<_, Option<i64>>(0)
             })
             .unwrap_or(None)
@@ -134,10 +132,10 @@ impl AuthStore {
                 );
 
                 CREATE TABLE IF NOT EXISTS apps (
-                    app_id TEXT PRIMARY KEY,
-                    project_id TEXT UNIQUE NOT NULL,
-                    api_key TEXT UNIQUE NOT NULL,
+                    id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    project_id TEXT UNIQUE NOT NULL,
+                    api_key TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
 
@@ -151,9 +149,10 @@ impl AuthStore {
                     photo_url TEXT,
                     providers TEXT NOT NULL DEFAULT '[]',
                     disabled INTEGER NOT NULL DEFAULT 0,
-                    valid_since TEXT NOT NULL,
+                    valid_since TEXT NOT NULL DEFAULT '0',
                     created_at TEXT NOT NULL,
-                    last_login_at TEXT
+                    last_login_at TEXT,
+                    password_hash TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_users_app_id ON users(app_id);
@@ -171,16 +170,18 @@ impl AuthStore {
 
                 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_uid ON refresh_tokens(app_id, uid);
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO auth_schema_version (version, applied_at)
                 VALUES (1, datetime('now'));",
             )?;
         }
 
         if version < 2 {
+            let has_pw_col = has_column(&conn, "users", "password_hash")?;
+            if !has_pw_col {
+                conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT;", [])?;
+            }
             conn.execute_batch(
-                "ALTER TABLE users ADD COLUMN password_hash TEXT;
-
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_app_email
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_app_email
                     ON users(app_id, email) WHERE email IS NOT NULL;
 
                 CREATE TABLE IF NOT EXISTS oob_codes (
@@ -197,7 +198,7 @@ impl AuthStore {
                 CREATE INDEX IF NOT EXISTS idx_oob_codes_app_email
                     ON oob_codes(app_id, email);
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO auth_schema_version (version, applied_at)
                 VALUES (2, datetime('now'));",
             )?;
         }
@@ -224,7 +225,7 @@ impl AuthStore {
                 CREATE INDEX IF NOT EXISTS idx_federated_uid
                     ON federated_identities(app_id, uid);
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO auth_schema_version (version, applied_at)
                 VALUES (3, datetime('now'));",
             )?;
         }
@@ -247,7 +248,7 @@ impl AuthStore {
                     expires_at INTEGER NOT NULL
                 );
 
-                INSERT INTO schema_version (version, applied_at)
+                INSERT INTO auth_schema_version (version, applied_at)
                 VALUES (4, datetime('now'));",
             )?;
         }
@@ -307,9 +308,9 @@ impl AuthStore {
         let conn = self.get_conn()?;
         let now = now_secs().to_string();
         conn.execute(
-            "INSERT INTO apps (app_id, project_id, api_key, name, created_at)
+            "INSERT INTO apps (id, project_id, api_key, name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(app_id) DO UPDATE SET
+             ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
                 api_key = excluded.api_key,
                 name = excluded.name",
@@ -325,51 +326,21 @@ impl AuthStore {
     }
 
     pub fn resolve_app_by_api_key(&self, api_key: &str) -> anyhow::Result<Option<AuthApp>> {
-        {
-            let conn = self.get_conn()?;
-            let found = conn
-                .query_row(
-                    "SELECT app_id, project_id, api_key, name FROM apps WHERE api_key = ?1",
-                    params![api_key],
-                    |row| {
-                        Ok(AuthApp {
-                            app_id: row.get(0)?,
-                            project_id: row.get(1)?,
-                            api_key: row.get(2)?,
-                            name: row.get(3)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-
-        // Fallback: check Console's admin.db if present in the same data_dir.
-        if self.admin_db_path.exists() {
-            if let Ok(admin_conn) = Connection::open(&self.admin_db_path) {
-                let found = admin_conn
-                    .query_row(
-                        "SELECT id, project_id, api_key, name FROM apps WHERE api_key = ?1",
-                        params![api_key],
-                        |row| {
-                            Ok(AuthApp {
-                                app_id: row.get(0)?,
-                                project_id: row.get(1)?,
-                                api_key: row.get(2)?,
-                                name: row.get(3)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-                if found.is_some() {
-                    return Ok(found);
-                }
-            }
-        }
-
-        Ok(None)
+        let conn = self.get_conn()?;
+        conn.query_row(
+            "SELECT id, project_id, api_key, name FROM apps WHERE api_key = ?1",
+            params![api_key],
+            |row| {
+                Ok(AuthApp {
+                    app_id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    api_key: row.get(2)?,
+                    name: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn upsert_user(&self, user: &AuthUser) -> anyhow::Result<()> {
@@ -409,77 +380,34 @@ impl AuthStore {
     }
 
     pub fn get_user(&self, app_id: &str, uid: &str) -> anyhow::Result<Option<AuthUser>> {
-        {
-            let conn = self.get_conn()?;
-            let found = conn
-                .query_row(
-                    "SELECT uid, app_id, email, email_verified, phone_number, display_name,
-                            photo_url, providers, disabled, valid_since, created_at, last_login_at
-                     FROM users WHERE app_id = ?1 AND uid = ?2",
-                    params![app_id, uid],
-                    |row| {
-                        let providers_raw: String = row.get(7)?;
-                        let providers: Vec<String> =
-                            serde_json::from_str(&providers_raw).unwrap_or_default();
-                        Ok(AuthUser {
-                            uid: row.get(0)?,
-                            app_id: row.get(1)?,
-                            email: row.get(2)?,
-                            email_verified: row.get::<_, i64>(3)? != 0,
-                            phone_number: row.get(4)?,
-                            display_name: row.get(5)?,
-                            photo_url: row.get(6)?,
-                            providers,
-                            disabled: row.get::<_, i64>(8)? != 0,
-                            valid_since: row.get(9)?,
-                            created_at: row.get(10)?,
-                            last_login_at: row.get(11)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-
-        // Fallback: check Console's admin.db app_users if present.
-        if self.admin_db_path.exists() {
-            if let Ok(admin_conn) = Connection::open(&self.admin_db_path) {
-                let found = admin_conn
-                    .query_row(
-                        "SELECT uid, app_id, email, phone, display_name, providers, disabled, created_at, last_sign_in_at
-                         FROM app_users WHERE app_id = ?1 AND uid = ?2",
-                        params![app_id, uid],
-                        |row| {
-                            let providers_raw: String = row.get(5)?;
-                            let providers: Vec<String> =
-                                serde_json::from_str(&providers_raw).unwrap_or_default();
-                            let created_at: String = row.get(7)?;
-                            Ok(AuthUser {
-                                uid: row.get(0)?,
-                                app_id: row.get(1)?,
-                                email: row.get(2)?,
-                                email_verified: false,
-                                phone_number: row.get(3)?,
-                                display_name: row.get(4)?,
-                                photo_url: None,
-                                providers,
-                                disabled: row.get::<_, i64>(6)? != 0,
-                                valid_since: created_at.clone(),
-                                created_at,
-                                last_login_at: row.get(8)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-                if found.is_some() {
-                    return Ok(found);
-                }
-            }
-        }
-
-        Ok(None)
+        let conn = self.get_conn()?;
+        conn.query_row(
+            "SELECT uid, app_id, email, email_verified, phone_number, display_name,
+                    photo_url, providers, disabled, valid_since, created_at, last_login_at
+             FROM users WHERE app_id = ?1 AND uid = ?2",
+            params![app_id, uid],
+            |row| {
+                let providers_raw: String = row.get(7)?;
+                let providers: Vec<String> =
+                    serde_json::from_str(&providers_raw).unwrap_or_default();
+                Ok(AuthUser {
+                    uid: row.get(0)?,
+                    app_id: row.get(1)?,
+                    email: row.get(2)?,
+                    email_verified: row.get::<_, i64>(3)? != 0,
+                    phone_number: row.get(4)?,
+                    display_name: row.get(5)?,
+                    photo_url: row.get(6)?,
+                    providers,
+                    disabled: row.get::<_, i64>(8)? != 0,
+                    valid_since: row.get(9)?,
+                    created_at: row.get(10)?,
+                    last_login_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn issue_refresh_token(
@@ -633,81 +561,36 @@ impl AuthStore {
         email: &str,
     ) -> anyhow::Result<Option<(AuthUser, Option<String>)>> {
         let normalized = email.trim().to_lowercase();
-        {
-            let conn = self.get_conn()?;
-            let found = conn
-                .query_row(
-                    "SELECT uid, app_id, email, email_verified, phone_number, display_name,
-                            photo_url, providers, disabled, valid_since, created_at, last_login_at, password_hash
-                     FROM users WHERE app_id = ?1 AND lower(email) = ?2",
-                    params![app_id, normalized],
-                    |row| {
-                        let providers_raw: String = row.get(7)?;
-                        let providers: Vec<String> =
-                            serde_json::from_str(&providers_raw).unwrap_or_default();
-                        let user = AuthUser {
-                            uid: row.get(0)?,
-                            app_id: row.get(1)?,
-                            email: row.get(2)?,
-                            email_verified: row.get::<_, i64>(3)? != 0,
-                            phone_number: row.get(4)?,
-                            display_name: row.get(5)?,
-                            photo_url: row.get(6)?,
-                            providers,
-                            disabled: row.get::<_, i64>(8)? != 0,
-                            valid_since: row.get(9)?,
-                            created_at: row.get(10)?,
-                            last_login_at: row.get(11)?,
-                        };
-                        let pw_hash: Option<String> = row.get(12)?;
-                        Ok((user, pw_hash))
-                    },
-                )
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-
-        // Fallback: check Console's admin.db app_users if present.
-        if self.admin_db_path.exists() {
-            if let Ok(admin_conn) = Connection::open(&self.admin_db_path) {
-                let found = admin_conn
-                    .query_row(
-                        "SELECT uid, app_id, email, phone, display_name, providers, disabled, created_at, last_sign_in_at, password_hash
-                         FROM app_users WHERE app_id = ?1 AND lower(email) = ?2",
-                        params![app_id, normalized],
-                        |row| {
-                            let providers_raw: String = row.get(5)?;
-                            let providers: Vec<String> =
-                                serde_json::from_str(&providers_raw).unwrap_or_default();
-                            let created_at: String = row.get(7)?;
-                            let user = AuthUser {
-                                uid: row.get(0)?,
-                                app_id: row.get(1)?,
-                                email: row.get(2)?,
-                                email_verified: false,
-                                phone_number: row.get(3)?,
-                                display_name: row.get(4)?,
-                                photo_url: None,
-                                providers,
-                                disabled: row.get::<_, i64>(6)? != 0,
-                                valid_since: created_at.clone(),
-                                created_at,
-                                last_login_at: row.get(8)?,
-                            };
-                            let pw_hash: Option<String> = row.get(9)?;
-                            Ok((user, pw_hash))
-                        },
-                    )
-                    .optional()?;
-                if found.is_some() {
-                    return Ok(found);
-                }
-            }
-        }
-
-        Ok(None)
+        let conn = self.get_conn()?;
+        conn.query_row(
+            "SELECT uid, app_id, email, email_verified, phone_number, display_name,
+                    photo_url, providers, disabled, valid_since, created_at, last_login_at, password_hash
+             FROM users WHERE app_id = ?1 AND lower(email) = ?2",
+            params![app_id, normalized],
+            |row| {
+                let providers_raw: String = row.get(7)?;
+                let providers: Vec<String> =
+                    serde_json::from_str(&providers_raw).unwrap_or_default();
+                let user = AuthUser {
+                    uid: row.get(0)?,
+                    app_id: row.get(1)?,
+                    email: row.get(2)?,
+                    email_verified: row.get::<_, i64>(3)? != 0,
+                    phone_number: row.get(4)?,
+                    display_name: row.get(5)?,
+                    photo_url: row.get(6)?,
+                    providers,
+                    disabled: row.get::<_, i64>(8)? != 0,
+                    valid_since: row.get(9)?,
+                    created_at: row.get(10)?,
+                    last_login_at: row.get(11)?,
+                };
+                let pw_hash: Option<String> = row.get(12)?;
+                Ok((user, pw_hash))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn touch_last_login(&self, app_id: &str, uid: &str) -> anyhow::Result<()> {
@@ -956,28 +839,23 @@ impl AuthStore {
             if let Some(cfg) = found {
                 return Ok(cfg);
             }
-        }
-
-        // Fallback: check Console's admin.db app_auth_providers if present.
-        if self.admin_db_path.exists() {
-            if let Ok(admin_conn) = Connection::open(&self.admin_db_path) {
-                let found = admin_conn
-                    .query_row(
-                        "SELECT google_enabled, google_client_id, google_client_secret
-                         FROM app_auth_providers WHERE app_id = ?1",
-                        params![app_id],
-                        |row| {
-                            Ok(GoogleOAuthConfig {
-                                enabled: row.get::<_, i64>(0)? != 0,
-                                client_id: row.get(1)?,
-                                client_secret: row.get(2)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-                if let Some(cfg) = found {
-                    return Ok(cfg);
-                }
+            // Check Console's app_auth_providers table in flamebaze.db if present.
+            if let Ok(Some(cfg)) = conn
+                .query_row(
+                    "SELECT google_enabled, google_client_id, google_client_secret
+                     FROM app_auth_providers WHERE app_id = ?1",
+                    params![app_id],
+                    |row| {
+                        Ok(GoogleOAuthConfig {
+                            enabled: row.get::<_, i64>(0)? != 0,
+                            client_id: row.get(1)?,
+                            client_secret: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+            {
+                return Ok(cfg);
             }
         }
 
@@ -1168,26 +1046,22 @@ impl AuthStore {
             if let Some(cfg) = found {
                 return Ok(cfg);
             }
-        }
-
-        if self.admin_db_path.exists() {
-            if let Ok(admin_conn) = Connection::open(&self.admin_db_path) {
-                let found = admin_conn
-                    .query_row(
-                        "SELECT phone_password_enabled, phone_otp_enabled
-                         FROM app_auth_providers WHERE app_id = ?1",
-                        params![app_id],
-                        |row| {
-                            Ok(PhoneAuthConfig {
-                                phone_password_enabled: row.get::<_, i64>(0)? != 0,
-                                phone_otp_enabled: row.get::<_, i64>(1)? != 0,
-                            })
-                        },
-                    )
-                    .optional()?;
-                if let Some(cfg) = found {
-                    return Ok(cfg);
-                }
+            // Check Console's app_auth_providers table in flamebaze.db if present.
+            if let Ok(Some(cfg)) = conn
+                .query_row(
+                    "SELECT phone_password_enabled, phone_otp_enabled
+                     FROM app_auth_providers WHERE app_id = ?1",
+                    params![app_id],
+                    |row| {
+                        Ok(PhoneAuthConfig {
+                            phone_password_enabled: row.get::<_, i64>(0)? != 0,
+                            phone_otp_enabled: row.get::<_, i64>(1)? != 0,
+                        })
+                    },
+                )
+                .optional()
+            {
+                return Ok(cfg);
             }
         }
 
@@ -1199,80 +1073,36 @@ impl AuthStore {
         app_id: &str,
         phone: &str,
     ) -> anyhow::Result<Option<(AuthUser, Option<String>)>> {
-        {
-            let conn = self.get_conn()?;
-            let found = conn
-                .query_row(
-                    "SELECT uid, app_id, email, email_verified, phone_number, display_name,
-                            photo_url, providers, disabled, valid_since, created_at, last_login_at, password_hash
-                     FROM users WHERE app_id = ?1 AND phone_number = ?2",
-                    params![app_id, phone],
-                    |row| {
-                        let providers_raw: String = row.get(7)?;
-                        let providers: Vec<String> =
-                            serde_json::from_str(&providers_raw).unwrap_or_default();
-                        let user = AuthUser {
-                            uid: row.get(0)?,
-                            app_id: row.get(1)?,
-                            email: row.get(2)?,
-                            email_verified: row.get::<_, i64>(3)? != 0,
-                            phone_number: row.get(4)?,
-                            display_name: row.get(5)?,
-                            photo_url: row.get(6)?,
-                            providers,
-                            disabled: row.get::<_, i64>(8)? != 0,
-                            valid_since: row.get(9)?,
-                            created_at: row.get(10)?,
-                            last_login_at: row.get(11)?,
-                        };
-                        let pw_hash: Option<String> = row.get(12)?;
-                        Ok((user, pw_hash))
-                    },
-                )
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-
-        if self.admin_db_path.exists() {
-            if let Ok(admin_conn) = Connection::open(&self.admin_db_path) {
-                let found = admin_conn
-                    .query_row(
-                        "SELECT uid, app_id, email, phone, display_name, providers, disabled, created_at, last_sign_in_at, password_hash
-                         FROM app_users WHERE app_id = ?1 AND phone = ?2",
-                        params![app_id, phone],
-                        |row| {
-                            let providers_raw: String = row.get(5)?;
-                            let providers: Vec<String> =
-                                serde_json::from_str(&providers_raw).unwrap_or_default();
-                            let created_at: String = row.get(7)?;
-                            let user = AuthUser {
-                                uid: row.get(0)?,
-                                app_id: row.get(1)?,
-                                email: row.get(2)?,
-                                email_verified: false,
-                                phone_number: row.get(3)?,
-                                display_name: row.get(4)?,
-                                photo_url: None,
-                                providers,
-                                disabled: row.get::<_, i64>(6)? != 0,
-                                valid_since: created_at.clone(),
-                                created_at,
-                                last_login_at: row.get(8)?,
-                            };
-                            let pw_hash: Option<String> = row.get(9)?;
-                            Ok((user, pw_hash))
-                        },
-                    )
-                    .optional()?;
-                if found.is_some() {
-                    return Ok(found);
-                }
-            }
-        }
-
-        Ok(None)
+        let conn = self.get_conn()?;
+        conn.query_row(
+            "SELECT uid, app_id, email, email_verified, phone_number, display_name,
+                    photo_url, providers, disabled, valid_since, created_at, last_login_at, password_hash
+             FROM users WHERE app_id = ?1 AND phone_number = ?2",
+            params![app_id, phone],
+            |row| {
+                let providers_raw: String = row.get(7)?;
+                let providers: Vec<String> =
+                    serde_json::from_str(&providers_raw).unwrap_or_default();
+                let user = AuthUser {
+                    uid: row.get(0)?,
+                    app_id: row.get(1)?,
+                    email: row.get(2)?,
+                    email_verified: row.get::<_, i64>(3)? != 0,
+                    phone_number: row.get(4)?,
+                    display_name: row.get(5)?,
+                    photo_url: row.get(6)?,
+                    providers,
+                    disabled: row.get::<_, i64>(8)? != 0,
+                    valid_since: row.get(9)?,
+                    created_at: row.get(10)?,
+                    last_login_at: row.get(11)?,
+                };
+                let pw_hash: Option<String> = row.get(12)?;
+                Ok((user, pw_hash))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn create_phone_user(
@@ -1470,6 +1300,17 @@ fn hash_token(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 fn now_secs() -> u64 {
