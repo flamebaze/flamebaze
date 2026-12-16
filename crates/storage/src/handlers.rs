@@ -54,6 +54,8 @@ pub struct ListObjectsQuery {
 pub struct UploadQuery {
     pub upload_type: Option<String>,
     pub name: Option<String>,
+    #[serde(rename = "upload_id", alias = "uploadId")]
+    pub upload_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -102,11 +104,23 @@ pub async fn upload_object(
     Query(q): Query<UploadQuery>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<crate::store::ObjectMetadata>, StorageError> {
+) -> Result<Response, StorageError> {
     validate_segment(&bucket, "bucket")?;
     let bucket_rec = state.store.ensure_bucket(&bucket)?;
 
     let upload_type = q.upload_type.as_deref().unwrap_or("media");
+    if upload_type == "resumable" {
+        return start_resumable_upload(
+            &state,
+            &bucket,
+            &bucket_rec.project_id,
+            &q,
+            &headers,
+            &body,
+        )
+        .await;
+    }
+
     let (object_name, mut patch, payload) = match upload_type {
         "media" => {
             let name = q.name.ok_or_else(|| {
@@ -173,7 +187,317 @@ pub async fn upload_object(
         .store
         .put_object_metadata(&bucket, &object_name, &payload, patch)?;
 
-    Ok(Json(meta))
+    Ok(Json(meta).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ResumableStartBody {
+    name: Option<String>,
+    content_type: Option<String>,
+    cache_control: Option<String>,
+    content_disposition: Option<String>,
+    content_encoding: Option<String>,
+    content_language: Option<String>,
+    metadata: Option<std::collections::BTreeMap<String, String>>,
+}
+
+fn resumable_part_path(data_dir: &str, upload_id: &str) -> std::path::PathBuf {
+    std::path::Path::new(data_dir)
+        .join("storage")
+        .join("resumable")
+        .join(format!("{upload_id}.part"))
+}
+
+async fn start_resumable_upload(
+    state: &AppState,
+    bucket: &str,
+    project_id: &str,
+    q: &UploadQuery,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Response, StorageError> {
+    let parsed_body: ResumableStartBody = if body.is_empty() {
+        ResumableStartBody::default()
+    } else {
+        serde_json::from_slice(body).map_err(|e| {
+            StorageError::BadRequest(format!("Invalid resumable metadata JSON: {e}"))
+        })?
+    };
+
+    let object_name = q
+        .name
+        .clone()
+        .or(parsed_body.name)
+        .ok_or_else(|| StorageError::BadRequest("Object name is required".to_string()))?;
+    validate_object_key(&object_name)?;
+
+    let content_type = parsed_body
+        .content_type
+        .or_else(|| {
+            headers
+                .get("x-upload-content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| {
+            mime_guess::from_path(&object_name)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_string()
+        });
+
+    if let Some(declared_len) = headers
+        .get("x-upload-content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        enforce_quota(state, project_id, bucket, &object_name, declared_len).await?;
+    }
+
+    let patch = MetadataPatch {
+        content_type: Some(content_type.clone()),
+        cache_control: parsed_body.cache_control,
+        content_disposition: parsed_body.content_disposition,
+        content_encoding: parsed_body.content_encoding,
+        content_language: parsed_body.content_language,
+        download_tokens: None,
+        metadata: parsed_body.metadata,
+    };
+
+    let session =
+        state
+            .store
+            .create_resumable_session(bucket, &object_name, &content_type, &patch)?;
+
+    let part_path = resumable_part_path(&state.config.data_dir, &session.upload_id);
+    if let Some(parent) = part_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::File::create(&part_path).await?;
+
+    let upload_url = if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        format!(
+            "http://{}/v0/b/{}/o?uploadType=resumable&upload_id={}",
+            host, bucket, session.upload_id
+        )
+    } else {
+        format!(
+            "/v0/b/{}/o?uploadType=resumable&upload_id={}",
+            bucket, session.upload_id
+        )
+    };
+
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(val) = HeaderValue::from_str(&upload_url) {
+        resp.headers_mut().insert("x-goog-upload-url", val);
+    }
+    resp.headers_mut()
+        .insert("x-goog-upload-status", HeaderValue::from_static("active"));
+    resp.headers_mut().insert(
+        "x-goog-upload-chunk-granularity",
+        HeaderValue::from_static("262144"),
+    );
+    Ok(resp)
+}
+
+pub async fn resumable_put(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(q): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StorageError> {
+    validate_segment(&bucket, "bucket")?;
+    let bucket_rec = state.store.ensure_bucket(&bucket)?;
+
+    if q.upload_type.as_deref() != Some("resumable") {
+        return Err(StorageError::BadRequest(
+            "Query parameter uploadType=resumable is required".to_string(),
+        ));
+    }
+    let upload_id = q
+        .upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            StorageError::BadRequest("Query parameter 'upload_id' is required".to_string())
+        })?;
+
+    let session = state.store.get_resumable_session(&bucket, upload_id)?;
+    let cmd = headers
+        .get("x-goog-upload-command")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "upload, finalize".to_string());
+
+    if cmd == "query" {
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            "x-goog-upload-size-received",
+            HeaderValue::from_str(&session.bytes_received.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("0")),
+        );
+        resp.headers_mut().insert(
+            "x-goog-upload-status",
+            HeaderValue::from_str(&session.status)
+                .unwrap_or_else(|_| HeaderValue::from_static("active")),
+        );
+        return Ok(resp);
+    }
+
+    if cmd == "cancel" {
+        let part_path = resumable_part_path(&state.config.data_dir, upload_id);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        state.store.delete_resumable_session(&bucket, upload_id)?;
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            "x-goog-upload-status",
+            HeaderValue::from_static("cancelled"),
+        );
+        return Ok(resp);
+    }
+
+    if session.status != "active" {
+        return Err(StorageError::BadRequest(format!(
+            "Resumable upload session is '{}', not active",
+            session.status
+        )));
+    }
+
+    if let Some(offset_hdr) = headers
+        .get("x-goog-upload-offset")
+        .and_then(|v| v.to_str().ok())
+    {
+        let offset: u64 = offset_hdr.trim().parse().map_err(|_| {
+            StorageError::BadRequest("Invalid X-Goog-Upload-Offset header".to_string())
+        })?;
+        if offset != session.bytes_received {
+            return Err(StorageError::BadRequest(format!(
+                "Upload offset mismatch: expected {}, got {}",
+                session.bytes_received, offset
+            )));
+        }
+    }
+
+    let do_upload = cmd.contains("upload");
+    let do_finalize = cmd.contains("finalize");
+    if !do_upload && !do_finalize {
+        return Err(StorageError::BadRequest(format!(
+            "Unsupported X-Goog-Upload-Command '{cmd}'"
+        )));
+    }
+
+    let new_total =
+        session
+            .bytes_received
+            .saturating_add(if do_upload { body.len() as u64 } else { 0 });
+
+    enforce_quota(
+        &state,
+        &bucket_rec.project_id,
+        &bucket,
+        &session.object_name,
+        new_total,
+    )
+    .await?;
+
+    let part_path = resumable_part_path(&state.config.data_dir, upload_id);
+    if do_upload && !body.is_empty() {
+        use tokio::io::AsyncWriteExt;
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .await?;
+        file.write_all(&body).await?;
+        file.flush().await?;
+    }
+
+    if !do_finalize {
+        state
+            .store
+            .update_resumable_progress(upload_id, new_total, "active")?;
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert("x-goog-upload-status", HeaderValue::from_static("active"));
+        resp.headers_mut().insert(
+            "x-goog-upload-size-received",
+            HeaderValue::from_str(&new_total.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("0")),
+        );
+        return Ok(resp);
+    }
+
+    let full_bytes = match tokio::fs::read(&part_path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+
+    state
+        .backend
+        .put_object(&bucket, &session.object_name, &full_bytes)
+        .await?;
+    let meta = state.store.put_object_metadata(
+        &bucket,
+        &session.object_name,
+        &full_bytes,
+        session.metadata_patch,
+    )?;
+
+    let _ = tokio::fs::remove_file(&part_path).await;
+    state
+        .store
+        .update_resumable_progress(upload_id, full_bytes.len() as u64, "final")?;
+
+    let mut resp = Json(meta).into_response();
+    resp.headers_mut()
+        .insert("x-goog-upload-status", HeaderValue::from_static("final"));
+    Ok(resp)
+}
+
+pub async fn resumable_delete(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(q): Query<UploadQuery>,
+) -> Result<Response, StorageError> {
+    validate_segment(&bucket, "bucket")?;
+    state.store.ensure_bucket(&bucket)?;
+
+    let upload_id = q
+        .upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            StorageError::BadRequest("Query parameter 'upload_id' is required".to_string())
+        })?;
+
+    let part_path = resumable_part_path(&state.config.data_dir, upload_id);
+    let _ = tokio::fs::remove_file(&part_path).await;
+    let deleted = state.store.delete_resumable_session(&bucket, upload_id)?;
+    if !deleted {
+        return Err(StorageError::NotFound(format!(
+            "Resumable upload '{upload_id}' not found"
+        )));
+    }
+
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        "x-goog-upload-status",
+        HeaderValue::from_static("cancelled"),
+    );
+    Ok(resp)
 }
 
 pub async fn get_object(

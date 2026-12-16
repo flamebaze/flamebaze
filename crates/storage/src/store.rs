@@ -46,7 +46,7 @@ pub struct ObjectMetadata {
     pub metadata: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetadataPatch {
     pub content_type: Option<String>,
@@ -56,6 +56,20 @@ pub struct MetadataPatch {
     pub content_language: Option<String>,
     pub download_tokens: Option<String>,
     pub metadata: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumableSession {
+    pub upload_id: String,
+    pub bucket: String,
+    pub object_name: String,
+    pub content_type: String,
+    pub metadata_patch: MetadataPatch,
+    pub bytes_received: u64,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +124,17 @@ impl StorageStore {
                 PRIMARY KEY (bucket, name)
             );
             CREATE INDEX IF NOT EXISTS idx_objects_bucket_name ON objects(bucket, name);
+            CREATE TABLE IF NOT EXISTS resumable_uploads (
+                upload_id TEXT PRIMARY KEY,
+                bucket TEXT NOT NULL,
+                object_name TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                metadata_patch TEXT NOT NULL DEFAULT '{}',
+                bytes_received INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -537,6 +562,115 @@ impl StorageStore {
         )
         .optional()
         .map_err(|e| StorageError::Internal(e.to_string()))
+    }
+
+    pub fn create_resumable_session(
+        &self,
+        bucket: &str,
+        object_name: &str,
+        content_type: &str,
+        patch: &MetadataPatch,
+    ) -> Result<ResumableSession, StorageError> {
+        let mut rand_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let upload_id = hex::encode(rand_bytes);
+        let now = now_rfc3339();
+        let patch_json =
+            serde_json::to_string(patch).map_err(|e| StorageError::Internal(e.to_string()))?;
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO resumable_uploads (
+                upload_id, bucket, object_name, content_type, metadata_patch,
+                bytes_received, status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, ?6)",
+            params![
+                upload_id,
+                bucket,
+                object_name,
+                content_type,
+                patch_json,
+                now
+            ],
+        )
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+
+        Ok(ResumableSession {
+            upload_id,
+            bucket: bucket.to_string(),
+            object_name: object_name.to_string(),
+            content_type: content_type.to_string(),
+            metadata_patch: patch.clone(),
+            bytes_received: 0,
+            status: "active".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_resumable_session(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+    ) -> Result<ResumableSession, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT upload_id, bucket, object_name, content_type, metadata_patch,
+                    bytes_received, status, created_at, updated_at
+             FROM resumable_uploads WHERE bucket = ?1 AND upload_id = ?2",
+            params![bucket, upload_id],
+            |row| {
+                let patch_raw: String = row.get(4)?;
+                let metadata_patch: MetadataPatch =
+                    serde_json::from_str(&patch_raw).unwrap_or_default();
+                Ok(ResumableSession {
+                    upload_id: row.get(0)?,
+                    bucket: row.get(1)?,
+                    object_name: row.get(2)?,
+                    content_type: row.get(3)?,
+                    metadata_patch,
+                    bytes_received: row.get::<_, i64>(5)? as u64,
+                    status: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| StorageError::Internal(e.to_string()))?
+        .ok_or_else(|| StorageError::NotFound(format!("Resumable upload '{upload_id}' not found")))
+    }
+
+    pub fn update_resumable_progress(
+        &self,
+        upload_id: &str,
+        bytes_received: u64,
+        status: &str,
+    ) -> Result<(), StorageError> {
+        let now = now_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE resumable_uploads SET bytes_received = ?1, status = ?2, updated_at = ?3
+             WHERE upload_id = ?4",
+            params![bytes_received as i64, status, now, upload_id],
+        )
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_resumable_session(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn
+            .execute(
+                "DELETE FROM resumable_uploads WHERE bucket = ?1 AND upload_id = ?2",
+                params![bucket, upload_id],
+            )
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(deleted > 0)
     }
 }
 

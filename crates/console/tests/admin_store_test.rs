@@ -1,4 +1,6 @@
-use flamebaze_console::admin_store::{AdminStore, CreateAppUserInput, UpdateAuthProvidersInput};
+use flamebaze_console::admin_store::{
+    AdminStore, CreateAppUserInput, UpdateAuthProvidersInput, UpdateStorageSettingsInput,
+};
 use tempfile::tempdir;
 
 #[test]
@@ -126,6 +128,38 @@ fn test_app_auth_providers_and_users_crud() -> anyhow::Result<()> {
     assert!(!store.delete_app_user(&app.id, &u2.uid)?);
     let after_delete = store.list_app_users(&app.id, None, 1, 10)?;
     assert_eq!(after_delete.total, 1);
+
+    Ok(())
+}
+
+#[test]
+fn test_storage_settings_crud_and_secret_masking() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("flamebaze.db");
+    let store = AdminStore::new(&db_path)?;
+
+    let defaults = store.get_storage_settings()?;
+    assert_eq!(defaults.provider, "local");
+    assert!(!defaults.has_secret);
+
+    let saved = store.upsert_storage_settings(UpdateStorageSettingsInput {
+        provider: "r2".to_string(),
+        max_storage_bytes: 5_000_000,
+        max_file_size_bytes: 500_000,
+        min_free_disk_bytes: 100_000,
+        endpoint_url: "https://acct.r2.cloudflarestorage.com".to_string(),
+        region: "".to_string(),
+        backing_bucket: "my-bucket".to_string(),
+        access_key_id: "AK123".to_string(),
+        secret_access_key: Some("supersecret".to_string()),
+    })?;
+    assert_eq!(saved.provider, "r2");
+    assert_eq!(saved.region, "auto");
+    assert!(saved.has_secret);
+
+    let json = serde_json::to_value(&saved)?;
+    assert!(json.get("secretAccessKey").is_none());
+    assert_eq!(json["hasSecret"], true);
 
     Ok(())
 }

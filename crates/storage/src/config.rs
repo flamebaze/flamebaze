@@ -21,6 +21,16 @@ pub struct StorageConfig {
     pub max_file_size_bytes: u64,
     #[serde(default = "default_min_free_disk_bytes")]
     pub min_free_disk_bytes: u64,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(default)]
+    pub backing_bucket: Option<String>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
 }
 
 fn default_host() -> String {
@@ -51,6 +61,10 @@ fn default_min_free_disk_bytes() -> u64 {
     DEFAULT_MIN_FREE_DISK_BYTES
 }
 
+fn default_region() -> String {
+    "us-east-1".to_string()
+}
+
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
@@ -61,6 +75,11 @@ impl Default for StorageConfig {
             max_storage_bytes: default_max_storage_bytes(),
             max_file_size_bytes: default_max_file_size_bytes(),
             min_free_disk_bytes: default_min_free_disk_bytes(),
+            endpoint_url: None,
+            region: default_region(),
+            backing_bucket: None,
+            access_key_id: None,
+            secret_access_key: None,
         }
     }
 }
@@ -89,6 +108,11 @@ impl StorageConfig {
             max_storage_bytes: Option<u64>,
             max_file_size_bytes: Option<u64>,
             min_free_disk_bytes: Option<u64>,
+            endpoint_url: Option<String>,
+            region: Option<String>,
+            backing_bucket: Option<String>,
+            access_key_id: Option<String>,
+            secret_access_key: Option<String>,
         }
 
         if let Some(file_cfg) = flamebaze_common::config::load_config::<FileConfig>(config_path)? {
@@ -118,6 +142,21 @@ impl StorageConfig {
                 }
                 if let Some(min_free) = sec.min_free_disk_bytes {
                     config.min_free_disk_bytes = min_free;
+                }
+                if let Some(ep) = sec.endpoint_url {
+                    config.endpoint_url = Some(ep);
+                }
+                if let Some(reg) = sec.region {
+                    config.region = reg;
+                }
+                if let Some(bb) = sec.backing_bucket {
+                    config.backing_bucket = Some(bb);
+                }
+                if let Some(ak) = sec.access_key_id {
+                    config.access_key_id = Some(ak);
+                }
+                if let Some(sk) = sec.secret_access_key {
+                    config.secret_access_key = Some(sk);
                 }
             }
         }
@@ -149,6 +188,31 @@ impl StorageConfig {
         if let Ok(min_free_env) = std::env::var("FLAMEBAZE_STORAGE_MIN_FREE_BYTES") {
             if let Ok(v) = min_free_env.parse::<u64>() {
                 config.min_free_disk_bytes = v;
+            }
+        }
+        if let Ok(ep_env) = std::env::var("FLAMEBAZE_STORAGE_ENDPOINT_URL") {
+            if !ep_env.trim().is_empty() {
+                config.endpoint_url = Some(ep_env);
+            }
+        }
+        if let Ok(reg_env) = std::env::var("FLAMEBAZE_STORAGE_REGION") {
+            if !reg_env.trim().is_empty() {
+                config.region = reg_env;
+            }
+        }
+        if let Ok(bb_env) = std::env::var("FLAMEBAZE_STORAGE_BACKING_BUCKET") {
+            if !bb_env.trim().is_empty() {
+                config.backing_bucket = Some(bb_env);
+            }
+        }
+        if let Ok(ak_env) = std::env::var("FLAMEBAZE_STORAGE_ACCESS_KEY_ID") {
+            if !ak_env.trim().is_empty() {
+                config.access_key_id = Some(ak_env);
+            }
+        }
+        if let Ok(sk_env) = std::env::var("FLAMEBAZE_STORAGE_SECRET_ACCESS_KEY") {
+            if !sk_env.trim().is_empty() {
+                config.secret_access_key = Some(sk_env);
             }
         }
 

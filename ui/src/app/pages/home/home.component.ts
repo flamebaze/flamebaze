@@ -15,6 +15,7 @@ import {
   ArrowRight,
   X,
   FolderKanban,
+  Settings,
 } from 'lucide-angular';
 
 interface AdminUser {
@@ -59,6 +60,13 @@ interface AppRecord {
             <span class="text-[11px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
               {{ apps().length }}
             </span>
+          </a>
+          <a
+            routerLink="/settings"
+            class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-900 hover:text-white transition-colors"
+          >
+            <lucide-icon [img]="Settings" [size]="16" aria-hidden="true"></lucide-icon>
+            <span>Admin Settings</span>
           </a>
         </nav>
 
@@ -292,6 +300,7 @@ export class HomeComponent implements OnInit {
   readonly ArrowRight = ArrowRight;
   readonly X = X;
   readonly FolderKanban = FolderKanban;
+  readonly Settings = Settings;
 
   currentUser = signal<AdminUser | null>(null);
   apps = signal<AppRecord[]>([]);

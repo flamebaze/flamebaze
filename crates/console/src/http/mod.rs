@@ -3,6 +3,7 @@ pub mod auth_admin;
 pub mod config;
 pub mod login;
 pub mod ratelimit;
+pub mod storage_admin;
 
 use crate::admin_store::AdminStore;
 use crate::config::ConsoleConfig;
@@ -49,6 +50,14 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/apps/:id/auth/users/:uid/reset-password",
             post(auth_admin::reset_user_password),
+        )
+        .route(
+            "/api/apps/:id/storage/rules",
+            get(storage_admin::get_storage_rules).put(storage_admin::update_storage_rules),
+        )
+        .route(
+            "/api/apps/:id/storage/usage",
+            get(storage_admin::get_storage_usage),
         )
         .fallback(static_or_spa_handler)
         .with_state(state)

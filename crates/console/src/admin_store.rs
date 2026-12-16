@@ -93,6 +93,22 @@ pub struct PaginatedAppUsers {
     pub page_size: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageRulesRecord {
+    pub rules_text: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageUsageSummary {
+    pub total_bytes: u64,
+    pub object_count: u64,
+    pub provider: String,
+    pub max_storage_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct AdminStore {
     conn: Arc<Mutex<Connection>>,
@@ -230,6 +246,20 @@ impl AdminStore {
 
                 INSERT INTO console_schema_version (version, applied_at)
                 VALUES (3, datetime('now'));",
+            )?;
+        }
+
+        if version < 4 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_storage_rules (
+                    app_id TEXT PRIMARY KEY,
+                    rules_text TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(app_id) REFERENCES apps(id) ON DELETE CASCADE
+                );
+
+                INSERT INTO console_schema_version (version, applied_at)
+                VALUES (4, datetime('now'));",
             )?;
         }
 
@@ -853,7 +883,101 @@ impl AdminStore {
         )?;
         Ok(deleted > 0)
     }
+
+    pub fn get_storage_rules(&self, app_id: &str) -> anyhow::Result<StorageRulesRecord> {
+        let conn = self.get_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT rules_text, updated_at FROM app_storage_rules WHERE app_id = ?1",
+                params![app_id],
+                |row| {
+                    Ok(StorageRulesRecord {
+                        rules_text: row.get(0)?,
+                        updated_at: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        Ok(row.unwrap_or_else(|| StorageRulesRecord {
+            rules_text: DEFAULT_STORAGE_RULES.to_string(),
+            updated_at: chrono_now(),
+        }))
+    }
+
+    pub fn upsert_storage_rules(
+        &self,
+        app_id: &str,
+        rules_text: &str,
+    ) -> anyhow::Result<StorageRulesRecord> {
+        let updated_at = chrono_now();
+        let conn = self.get_conn()?;
+        conn.execute(
+            "INSERT INTO app_storage_rules (app_id, rules_text, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(app_id) DO UPDATE SET
+                rules_text = excluded.rules_text,
+                updated_at = excluded.updated_at",
+            params![app_id, rules_text, updated_at],
+        )?;
+        Ok(StorageRulesRecord {
+            rules_text: rules_text.to_string(),
+            updated_at,
+        })
+    }
+
+    pub fn get_storage_usage(
+        &self,
+        data_dir: &Path,
+        project_id: &str,
+    ) -> anyhow::Result<StorageUsageSummary> {
+        let mut provider = "local".to_string();
+        let mut max_storage_bytes: u64 = 10 * 1024 * 1024 * 1024;
+
+        {
+            let conn = self.get_conn()?;
+            if let Ok(Some((prov, max_b))) = conn
+                .query_row(
+                    "SELECT provider, max_storage_bytes FROM storage_settings WHERE id = 1",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+                )
+                .optional()
+            {
+                provider = prov;
+                max_storage_bytes = max_b;
+            }
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut object_count: u64 = 0;
+        let storage_db = data_dir.join("storage").join("storage.db");
+        if storage_db.exists() {
+            if let Ok(s_conn) = Connection::open(&storage_db) {
+                if let Ok((bytes, count)) = s_conn.query_row(
+                    "SELECT COALESCE(SUM(o.size), 0), COUNT(o.name)
+                     FROM objects o
+                     INNER JOIN buckets b ON o.bucket = b.name
+                     WHERE b.project_id = ?1",
+                    params![project_id],
+                    |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+                ) {
+                    total_bytes = bytes;
+                    object_count = count;
+                }
+            }
+        }
+
+        Ok(StorageUsageSummary {
+            total_bytes,
+            object_count,
+            provider,
+            max_storage_bytes,
+        })
+    }
 }
+
+const DEFAULT_STORAGE_RULES: &str = "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n  }\n}\n";
 
 fn map_app_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppUserRecord> {
     let providers_raw: String = row.get(5)?;

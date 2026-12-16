@@ -2,6 +2,7 @@ import { Component, effect, inject, input, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpParams } from '@angular/common/http';
+import { RouterLink } from '@angular/router';
 import {
   LucideAngularModule,
   HardDrive,
@@ -18,6 +19,9 @@ import {
   X,
   ChevronRight,
   KeyRound,
+  Shield,
+  BarChart3,
+  CheckCircle2,
 } from 'lucide-angular';
 
 export interface StorageBucket {
@@ -49,12 +53,38 @@ interface ListObjectsResponse {
   nextPageToken?: string;
 }
 
+interface StorageUsageSummary {
+  totalBytes: number;
+  objectCount: number;
+  provider: string;
+  maxStorageBytes: number;
+}
+
+type StorageTab = 'files' | 'rules' | 'usage';
+
 @Component({
   selector: 'app-storage-panel',
   standalone: true,
-  imports: [CommonModule, FormsModule, LucideAngularModule],
+  imports: [CommonModule, FormsModule, RouterLink, LucideAngularModule],
   template: `
     <div class="space-y-5">
+      <!-- Storage Sub-tabs -->
+      <div class="border-b border-slate-800 flex items-center gap-6">
+        <button (click)="selectTab('files')" [class]="tabClass('files')">
+          <lucide-icon [img]="HardDrive" [size]="15" aria-hidden="true"></lucide-icon>
+          <span>Files</span>
+        </button>
+        <button (click)="selectTab('rules')" [class]="tabClass('rules')">
+          <lucide-icon [img]="Shield" [size]="15" aria-hidden="true"></lucide-icon>
+          <span>Rules</span>
+        </button>
+        <button (click)="selectTab('usage')" [class]="tabClass('usage')">
+          <lucide-icon [img]="BarChart3" [size]="15" aria-hidden="true"></lucide-icon>
+          <span>Usage</span>
+        </button>
+      </div>
+
+      @if (activeTab() === 'files') {
       <!-- Top Header & Bucket Switcher -->
       <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-center gap-3 min-w-0">
@@ -358,6 +388,88 @@ interface ListObjectsResponse {
           </div>
         }
       </div>
+      } @else if (activeTab() === 'rules') {
+        <!-- Rules Tab -->
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-4">
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <h3 class="text-base font-semibold text-slate-100">Storage Security Rules</h3>
+              <p class="text-xs text-slate-400 mt-0.5">
+                Define read and write access policies for <span class="font-mono text-slate-200">{{ projectId() }}</span>.
+              </p>
+            </div>
+            <button
+              (click)="saveRules()"
+              [disabled]="rulesSaving()"
+              class="bg-sky-400 hover:bg-sky-300 disabled:opacity-50 text-slate-950 font-semibold text-xs px-4 py-2 rounded-lg transition-colors"
+            >
+              {{ rulesSaving() ? 'Publishing...' : 'Publish Rules' }}
+            </button>
+          </div>
+
+          @if (rulesError()) {
+            <div class="bg-red-950/80 border border-red-900 text-red-200 rounded-lg p-3 text-xs">
+              {{ rulesError() }}
+            </div>
+          }
+          @if (rulesSaved()) {
+            <div class="bg-emerald-950/70 border border-emerald-800 text-emerald-200 rounded-lg p-3 text-xs flex items-center gap-2">
+              <lucide-icon [img]="CheckCircle2" [size]="15" class="text-emerald-400" aria-hidden="true"></lucide-icon>
+              <span>Storage security rules published.</span>
+            </div>
+          }
+
+          <textarea
+            rows="12"
+            [(ngModel)]="rulesText"
+            class="w-full bg-slate-950 border border-slate-800 focus:border-sky-500 rounded-xl p-4 text-xs font-mono text-sky-300 leading-relaxed outline-none"
+          ></textarea>
+        </div>
+      } @else {
+        <!-- Usage Tab -->
+        <div class="space-y-5">
+          @if (usageLoading()) {
+            <div class="text-sm text-slate-400">Loading storage usage...</div>
+          } @else {
+            @if (usage(); as u) {
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5">
+                <div class="text-xs text-slate-400">Total Storage Used</div>
+                <div class="text-2xl font-semibold text-slate-100 mt-1">{{ formatBytes(u.totalBytes.toString()) }}</div>
+              </div>
+              <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5">
+                <div class="text-xs text-slate-400">Total Objects</div>
+                <div class="text-2xl font-semibold text-slate-100 mt-1">{{ u.objectCount }}</div>
+              </div>
+              <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5">
+                <div class="text-xs text-slate-400">Active Provider</div>
+                <div class="text-2xl font-semibold text-sky-400 mt-1">{{ providerLabel(u.provider) }}</div>
+              </div>
+            </div>
+
+            <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-3">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-medium text-slate-200">Storage Quota</span>
+                <span class="font-mono text-slate-400">
+                  {{ formatBytes(u.totalBytes.toString()) }} / {{ formatBytes(u.maxStorageBytes.toString()) }} ({{ usagePercent(u) }}%)
+                </span>
+              </div>
+              <div class="w-full h-2.5 bg-slate-950 border border-slate-800 rounded-full overflow-hidden">
+                <div
+                  [style.width.%]="usagePercent(u)"
+                  [class]="usagePercent(u) > 80 ? 'h-full bg-amber-400 transition-all' : 'h-full bg-sky-400 transition-all'"
+                ></div>
+              </div>
+              <div class="pt-1 flex justify-end">
+                <a routerLink="/settings" class="text-xs text-sky-400 hover:text-sky-300">
+                  Configure provider &amp; quota in Admin Settings →
+                </a>
+              </div>
+            </div>
+            }
+          }
+        </div>
+      }
     </div>
   `,
 })
@@ -382,6 +494,17 @@ export class StoragePanelComponent {
   readonly X = X;
   readonly ChevronRight = ChevronRight;
   readonly KeyRound = KeyRound;
+  readonly Shield = Shield;
+  readonly BarChart3 = BarChart3;
+  readonly CheckCircle2 = CheckCircle2;
+
+  activeTab = signal<StorageTab>('files');
+  rulesText = '';
+  rulesSaving = signal(false);
+  rulesSaved = signal(false);
+  rulesError = signal('');
+  usage = signal<StorageUsageSummary | null>(null);
+  usageLoading = signal(false);
 
   buckets = signal<StorageBucket[]>([]);
   activeBucket = signal<string>('');
@@ -409,8 +532,92 @@ export class StoragePanelComponent {
       if (url && pid) {
         this.activeBucket.set(def || `${pid}.appspot.com`);
         this.loadBuckets();
+        this.loadRules();
+        this.loadUsage();
       }
     });
+  }
+
+  selectTab(tab: StorageTab) {
+    this.activeTab.set(tab);
+    if (tab === 'usage') {
+      this.loadUsage();
+    }
+  }
+
+  tabClass(tab: StorageTab): string {
+    const base = 'pb-3 text-sm font-medium border-b-2 transition-colors flex items-center gap-2 -mb-px';
+    return this.activeTab() === tab
+      ? `${base} border-sky-400 text-sky-400`
+      : `${base} border-transparent text-slate-400 hover:text-slate-200`;
+  }
+
+  loadRules() {
+    const pid = this.projectId();
+    if (!pid) return;
+    this.http
+      .get<{ rulesText: string }>(`/api/apps/${encodeURIComponent(pid)}/storage/rules`)
+      .subscribe({
+        next: (res) => {
+          this.rulesText = res.rulesText;
+        },
+      });
+  }
+
+  saveRules() {
+    const pid = this.projectId();
+    if (!pid) return;
+    this.rulesSaving.set(true);
+    this.rulesSaved.set(false);
+    this.rulesError.set('');
+    this.http
+      .put<{ rulesText: string }>(`/api/apps/${encodeURIComponent(pid)}/storage/rules`, {
+        rulesText: this.rulesText,
+      })
+      .subscribe({
+        next: (res) => {
+          this.rulesText = res.rulesText;
+          this.rulesSaving.set(false);
+          this.rulesSaved.set(true);
+        },
+        error: (err) => {
+          this.rulesSaving.set(false);
+          this.rulesError.set(err.error?.error || 'Failed to publish rules');
+        },
+      });
+  }
+
+  loadUsage() {
+    const pid = this.projectId();
+    if (!pid) return;
+    this.usageLoading.set(true);
+    this.http
+      .get<StorageUsageSummary>(`/api/apps/${encodeURIComponent(pid)}/storage/usage`)
+      .subscribe({
+        next: (res) => {
+          this.usage.set(res);
+          this.usageLoading.set(false);
+        },
+        error: () => {
+          this.usageLoading.set(false);
+        },
+      });
+  }
+
+  providerLabel(p: string): string {
+    switch (p.toLowerCase()) {
+      case 's3':
+        return 'AWS S3';
+      case 'r2':
+        return 'Cloudflare R2';
+      default:
+        return 'Local';
+    }
+  }
+
+  usagePercent(u: StorageUsageSummary): number {
+    if (!u.maxStorageBytes) return 0;
+    return Math.min(100, Math.round((u.totalBytes / u.maxStorageBytes) * 100));
   }
 
   loadBuckets() {

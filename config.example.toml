@@ -17,6 +17,12 @@ enabled = true
 host = "0.0.0.0"
 port = 9199
 enabled = true
+provider = "local" # Options: local, s3, r2
+# endpoint_url = "https://<account_id>.r2.cloudflarestorage.com"
+# region = "auto"
+# backing_bucket = "my-flamebaze-objects"
+# access_key_id = ""
+# secret_access_key = ""
 
 [functions]
 host = "0.0.0.0"

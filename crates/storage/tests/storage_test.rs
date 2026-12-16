@@ -256,3 +256,161 @@ async fn test_path_traversal_rejected() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_resumable_upload_multichunk_query_and_cancel() {
+    let (app, dir) = test_app(1024 * 1024, 1024 * 1024);
+
+    // 1. Start resumable upload session
+    let start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v0/b/myproj.appspot.com/o?uploadType=resumable&name=videos/clip.bin")
+                .header(header::HOST, "localhost:9199")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"contentType":"application/octet-stream"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    assert_eq!(
+        start.headers().get("x-goog-upload-status").unwrap(),
+        "active"
+    );
+    let upload_url = start
+        .headers()
+        .get("x-goog-upload-url")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let upload_id = upload_url.split("upload_id=").nth(1).unwrap().to_string();
+
+    // 2. Upload first chunk
+    let chunk1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/v0/b/myproj.appspot.com/o?uploadType=resumable&upload_id={upload_id}"
+                ))
+                .header("x-goog-upload-command", "upload")
+                .header("x-goog-upload-offset", "0")
+                .body(Body::from("hello "))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunk1.status(), StatusCode::OK);
+    assert_eq!(
+        chunk1.headers().get("x-goog-upload-size-received").unwrap(),
+        "6"
+    );
+
+    // 3. Query (pause/resume)
+    let query = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/v0/b/myproj.appspot.com/o?uploadType=resumable&upload_id={upload_id}"
+                ))
+                .header("x-goog-upload-command", "query")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(query.status(), StatusCode::OK);
+    assert_eq!(
+        query.headers().get("x-goog-upload-size-received").unwrap(),
+        "6"
+    );
+    assert_eq!(
+        query.headers().get("x-goog-upload-status").unwrap(),
+        "active"
+    );
+
+    // 4. Upload second chunk and finalize
+    let chunk2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/v0/b/myproj.appspot.com/o?uploadType=resumable&upload_id={upload_id}"
+                ))
+                .header("x-goog-upload-command", "upload, finalize")
+                .header("x-goog-upload-offset", "6")
+                .body(Body::from("world!"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunk2.status(), StatusCode::OK);
+    assert_eq!(
+        chunk2.headers().get("x-goog-upload-status").unwrap(),
+        "final"
+    );
+    let meta_bytes = axum::body::to_bytes(chunk2.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+    assert_eq!(meta["name"], "videos/clip.bin");
+    assert_eq!(meta["size"], "12");
+    assert!(
+        !dir.path()
+            .join("storage/resumable")
+            .join(format!("{upload_id}.part"))
+            .exists(),
+        "temp part file should be cleaned up on finalize"
+    );
+
+    // 5. Start another session and cancel via DELETE
+    let start2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v0/b/myproj.appspot.com/o?uploadType=resumable&name=videos/cancel.bin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let url2 = start2
+        .headers()
+        .get("x-goog-upload-url")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let id2 = url2.split("upload_id=").nth(1).unwrap();
+
+    let del = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/v0/b/myproj.appspot.com/o?uploadType=resumable&upload_id={id2}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert_eq!(
+        del.headers().get("x-goog-upload-status").unwrap(),
+        "cancelled"
+    );
+    assert!(!dir
+        .path()
+        .join("storage/resumable")
+        .join(format!("{id2}.part"))
+        .exists());
+}
