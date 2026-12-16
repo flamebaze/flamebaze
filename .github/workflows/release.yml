@@ -182,11 +182,9 @@ jobs:
         run: |
           mkdir -p docker-ctx/linux/amd64 docker-ctx/linux/arm64
           tar -xzf "release-assets/flamebaze-${{ matrix.service }}-x86_64-linux.tar.gz" -C docker-ctx/linux/amd64
-          mv "docker-ctx/linux/amd64/flamebaze-${{ matrix.service }}" docker-ctx/linux/amd64/flamebaze-service
           tar -xzf "release-assets/flamebaze-${{ matrix.service }}-aarch64-linux.tar.gz" -C docker-ctx/linux/arm64
-          mv "docker-ctx/linux/arm64/flamebaze-${{ matrix.service }}" docker-ctx/linux/arm64/flamebaze-service
 
-          cat <<'EOF' > docker-ctx/Dockerfile
+          cat <<EOF > docker-ctx/Dockerfile
           FROM alpine:3.20
           ARG TARGETPLATFORM
           RUN apk add --no-cache ca-certificates tzdata \
@@ -194,11 +192,11 @@ jobs:
               && adduser -S -u 1000 -G flamebaze flamebaze \
               && mkdir -p /var/lib/flamebaze \
               && chown -R flamebaze:flamebaze /var/lib/flamebaze
-          COPY ${TARGETPLATFORM}/flamebaze-service /usr/local/bin/flamebaze-service
+          COPY \${TARGETPLATFORM}/flamebaze-${{ matrix.service }} /usr/local/bin/flamebaze-${{ matrix.service }}
           USER flamebaze
           WORKDIR /var/lib/flamebaze
           ENV FLAMEBAZE_DATA_DIR=/var/lib/flamebaze
-          ENTRYPOINT ["/usr/local/bin/flamebaze-service"]
+          ENTRYPOINT ["/usr/local/bin/flamebaze-${{ matrix.service }}"]
           EOF
 
       - uses: docker/setup-qemu-action@v3
@@ -218,5 +216,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/flamebaze/flamebase-${{ matrix.service }}:latest
-            ghcr.io/flamebaze/flamebase-${{ matrix.service }}:${{ github.ref_name }}
+            ghcr.io/flamebaze/flamebaze-${{ matrix.service }}:latest
+            ghcr.io/flamebaze/flamebaze-${{ matrix.service }}:${{ github.ref_name }}
