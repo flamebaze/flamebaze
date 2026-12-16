@@ -1,4 +1,6 @@
-use crate::admin_store::{AppRecord, CreateAppUserInput, UpdateAuthProvidersInput};
+use crate::admin_store::{
+    AppRecord, CreateAppUserInput, UpdateAppUserInput, UpdateAuthProvidersInput,
+};
 use crate::http::apps::require_admin;
 use crate::http::AppState;
 use axum::{
@@ -111,28 +113,54 @@ pub async fn create_user(
     Ok((StatusCode::CREATED, Json(user)))
 }
 
-#[derive(Deserialize)]
-pub struct UpdateUserRequest {
-    pub disabled: Option<bool>,
-}
-
 pub async fn update_user(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, uid)): Path<(String, String)>,
-    Json(payload): Json<UpdateUserRequest>,
+    Json(payload): Json<UpdateAppUserInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin(&state, &headers)?;
     let app = resolve_app(&state, &id)?;
-    let disabled = payload
-        .disabled
-        .ok_or_else(|| bad_request("Field 'disabled' is required"))?;
     let user = state
         .store
-        .set_app_user_disabled(&app.id, &uid, disabled)
-        .map_err(internal_err)?
+        .update_app_user(&app.id, &uid, payload)
+        .map_err(|e| bad_request(e.to_string()))?
         .ok_or_else(|| not_found("User not found"))?;
     Ok(Json(user))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateDomainsRequest {
+    pub domains: Vec<String>,
+}
+
+pub async fn get_domains(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers)?;
+    let app = resolve_app(&state, &id)?;
+    let domains = state
+        .store
+        .get_authorized_domains(&app.id)
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "domains": domains })))
+}
+
+pub async fn update_domains(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateDomainsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers)?;
+    let app = resolve_app(&state, &id)?;
+    let domains = state
+        .store
+        .set_authorized_domains(&app.id, &payload.domains)
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "domains": domains })))
 }
 
 #[derive(Deserialize)]

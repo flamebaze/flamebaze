@@ -200,6 +200,9 @@ describe('Flamebaze Console UI', () => {
       phone_password_enabled: false,
       phone_otp_enabled: false,
     });
+    const domainsReq = httpMock.expectOne('/api/apps/demo/auth/domains');
+    domainsReq.flush({ domains: ['localhost', '127.0.0.1'] });
+
     panel.activeTab.set('providers');
     panel.providersForm.email_password_enabled = true;
     panel.saveProviders();

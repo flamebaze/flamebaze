@@ -53,6 +53,10 @@ pub fn create_router(state: AppState) -> Router {
             post(auth_admin::reset_user_password),
         )
         .route(
+            "/api/apps/:id/auth/domains",
+            get(auth_admin::get_domains).put(auth_admin::update_domains),
+        )
+        .route(
             "/api/apps/:id/storage/rules",
             get(storage_admin::get_storage_rules).put(storage_admin::update_storage_rules),
         )

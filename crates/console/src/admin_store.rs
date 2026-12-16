@@ -74,6 +74,17 @@ pub struct AppUserRecord {
     pub disabled: bool,
     pub created_at: String,
     pub last_sign_in_at: Option<String>,
+    #[serde(default)]
+    pub custom_claims: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateAppUserInput {
+    pub disabled: Option<bool>,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub custom_claims: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -317,6 +328,34 @@ impl AdminStore {
 
                 INSERT INTO console_schema_version (version, applied_at)
                 VALUES (5, datetime('now'));",
+            )?;
+        }
+
+        if version < 6 {
+            let has_claims: bool = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('users') WHERE name = 'custom_claims'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !has_claims {
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN custom_claims TEXT NOT NULL DEFAULT '{}';",
+                    [],
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_authorized_domains (
+                    app_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    PRIMARY KEY (app_id, domain),
+                    FOREIGN KEY(app_id) REFERENCES apps(id) ON DELETE CASCADE
+                );
+
+                INSERT INTO console_schema_version (version, applied_at)
+                VALUES (6, datetime('now'));",
             )?;
         }
 
@@ -754,7 +793,7 @@ impl AdminStore {
             )?;
 
             let mut stmt = conn.prepare(
-                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at, custom_claims
                  FROM users
                  WHERE app_id = ?1
                    AND (uid LIKE ?2 OR COALESCE(email, '') LIKE ?2 OR COALESCE(phone_number, '') LIKE ?2 OR COALESCE(display_name, '') LIKE ?2)
@@ -778,7 +817,7 @@ impl AdminStore {
             )?;
 
             let mut stmt = conn.prepare(
-                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at, custom_claims
                  FROM users
                  WHERE app_id = ?1
                  ORDER BY created_at DESC
@@ -884,6 +923,7 @@ impl AdminStore {
             disabled: false,
             created_at,
             last_sign_in_at: None,
+            custom_claims: serde_json::Map::new(),
         })
     }
 
@@ -904,13 +944,120 @@ impl AdminStore {
 
         let user = conn
             .query_row(
-                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at, custom_claims
                  FROM users WHERE app_id = ?1 AND uid = ?2",
                 params![app_id, uid],
                 map_app_user_row,
             )
             .optional()?;
         Ok(user)
+    }
+
+    pub fn update_app_user(
+        &self,
+        app_id: &str,
+        uid: &str,
+        input: UpdateAppUserInput,
+    ) -> anyhow::Result<Option<AppUserRecord>> {
+        let conn = self.get_conn()?;
+        let existing = conn
+            .query_row(
+                "SELECT uid, app_id, email, phone_number, display_name, providers, disabled, created_at, last_login_at, custom_claims
+                 FROM users WHERE app_id = ?1 AND uid = ?2",
+                params![app_id, uid],
+                map_app_user_row,
+            )
+            .optional()?;
+
+        let Some(mut user) = existing else {
+            return Ok(None);
+        };
+
+        if let Some(disabled) = input.disabled {
+            user.disabled = disabled;
+        }
+        if let Some(dn) = input.display_name {
+            let t = dn.trim();
+            user.display_name = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
+        }
+        if let Some(email) = input.email {
+            let t = email.trim().to_lowercase();
+            user.email = if t.is_empty() { None } else { Some(t) };
+        }
+        if let Some(phone) = input.phone {
+            let t = phone.trim();
+            user.phone = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
+        }
+        if let Some(claims) = input.custom_claims {
+            user.custom_claims = claims;
+        }
+
+        let claims_json = serde_json::to_string(&user.custom_claims)?;
+        conn.execute(
+            "UPDATE users
+             SET disabled = ?1, display_name = ?2, email = ?3, phone_number = ?4, custom_claims = ?5
+             WHERE app_id = ?6 AND uid = ?7",
+            params![
+                user.disabled as i64,
+                user.display_name,
+                user.email,
+                user.phone,
+                claims_json,
+                app_id,
+                uid,
+            ],
+        )?;
+
+        Ok(Some(user))
+    }
+
+    pub fn get_authorized_domains(&self, app_id: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.get_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT domain FROM app_authorized_domains WHERE app_id = ?1 ORDER BY domain ASC",
+        )?;
+        let rows = stmt.query_map(params![app_id], |row| row.get::<_, String>(0))?;
+        let mut domains = Vec::new();
+        for r in rows {
+            domains.push(r?);
+        }
+        if domains.is_empty() {
+            return Ok(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
+        }
+        Ok(domains)
+    }
+
+    pub fn set_authorized_domains(
+        &self,
+        app_id: &str,
+        domains: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        let conn = self.get_conn()?;
+        conn.execute(
+            "DELETE FROM app_authorized_domains WHERE app_id = ?1",
+            params![app_id],
+        )?;
+        let mut saved = Vec::new();
+        for d in domains {
+            let trimmed = d.trim().to_lowercase();
+            if !trimmed.is_empty() && !saved.contains(&trimmed) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO app_authorized_domains (app_id, domain) VALUES (?1, ?2)",
+                    params![app_id, trimmed],
+                )?;
+                saved.push(trimmed);
+            }
+        }
+        saved.sort();
+        Ok(saved)
     }
 
     pub fn reset_app_user_password(
@@ -1152,6 +1299,9 @@ const DEFAULT_STORAGE_RULES: &str = "rules_version = '2';\nservice firebase.stor
 fn map_app_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppUserRecord> {
     let providers_raw: String = row.get(5)?;
     let providers: Vec<String> = serde_json::from_str(&providers_raw).unwrap_or_default();
+    let claims_raw: String = row.get(9)?;
+    let custom_claims: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&claims_raw).unwrap_or_default();
     Ok(AppUserRecord {
         uid: row.get(0)?,
         app_id: row.get(1)?,
@@ -1162,6 +1312,7 @@ fn map_app_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppUserRecord> 
         disabled: row.get::<_, i64>(6)? != 0,
         created_at: row.get(7)?,
         last_sign_in_at: row.get(8)?,
+        custom_claims,
     })
 }
 

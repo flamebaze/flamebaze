@@ -1,5 +1,6 @@
 use flamebaze_console::admin_store::{
-    AdminStore, CreateAppUserInput, UpdateAuthProvidersInput, UpdateStorageSettingsInput,
+    AdminStore, CreateAppUserInput, UpdateAppUserInput, UpdateAuthProvidersInput,
+    UpdateStorageSettingsInput,
 };
 use tempfile::tempdir;
 
@@ -128,6 +129,38 @@ fn test_app_auth_providers_and_users_crud() -> anyhow::Result<()> {
     assert!(!store.delete_app_user(&app.id, &u2.uid)?);
     let after_delete = store.list_app_users(&app.id, None, 1, 10)?;
     assert_eq!(after_delete.total, 1);
+
+    // Update user details & custom claims
+    let mut claims = serde_json::Map::new();
+    claims.insert("role".to_string(), serde_json::json!("editor"));
+    let edited = store
+        .update_app_user(
+            &app.id,
+            &u1.uid,
+            UpdateAppUserInput {
+                disabled: Some(false),
+                display_name: Some("Alice Updated".to_string()),
+                email: None,
+                phone: Some("+15550109".to_string()),
+                custom_claims: Some(claims),
+            },
+        )?
+        .expect("updated user");
+    assert_eq!(edited.display_name.as_deref(), Some("Alice Updated"));
+    assert_eq!(edited.phone.as_deref(), Some("+15550109"));
+    assert_eq!(
+        edited.custom_claims.get("role"),
+        Some(&serde_json::json!("editor"))
+    );
+
+    // Authorized domains
+    let default_domains = store.get_authorized_domains(&app.id)?;
+    assert!(default_domains.contains(&"localhost".to_string()));
+    let saved_domains = store.set_authorized_domains(
+        &app.id,
+        &["localhost".to_string(), "app.example.com".to_string()],
+    )?;
+    assert_eq!(saved_domains, vec!["app.example.com", "localhost"]);
 
     Ok(())
 }

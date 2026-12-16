@@ -22,6 +22,7 @@ import {
   ChevronRight,
   Lock,
   Pencil,
+  Settings,
   ChevronDown,
 } from 'lucide-angular';
 
@@ -46,6 +47,7 @@ export interface AppUserRecord {
   disabled: boolean;
   created_at: string;
   last_sign_in_at: string | null;
+  custom_claims?: Record<string, unknown>;
 }
 
 interface PaginatedAppUsers {
@@ -55,7 +57,7 @@ interface PaginatedAppUsers {
   page_size: number;
 }
 
-type AuthTab = 'users' | 'providers';
+type AuthTab = 'users' | 'providers' | 'settings';
 
 @Component({
   selector: 'app-auth-panel',
@@ -82,6 +84,13 @@ type AuthTab = 'users' | 'providers';
           >
             <lucide-icon [img]="KeyRound" [size]="15" aria-hidden="true"></lucide-icon>
             <span>Sign-in method</span>
+          </button>
+          <button
+            (click)="activeTab.set('settings')"
+            [class]="tabClass('settings')"
+          >
+            <lucide-icon [img]="Settings" [size]="15" aria-hidden="true"></lucide-icon>
+            <span>Settings</span>
           </button>
         </div>
       </div>
@@ -180,7 +189,10 @@ type AuthTab = 'users' | 'providers';
                     </tr>
                   } @else {
                     @for (user of users(); track user.uid) {
-                      <tr class="hover:bg-slate-950/50 transition-colors">
+                      <tr
+                        (click)="openEditDrawer(user)"
+                        class="hover:bg-slate-950/50 transition-colors cursor-pointer"
+                      >
                         <td class="px-5 py-3.5">
                           <div class="flex items-center gap-2">
                             <span class="text-slate-100 font-medium">
@@ -232,7 +244,14 @@ type AuthTab = 'users' | 'providers';
                           </div>
                         </td>
                         <td class="px-5 py-3.5 text-right">
-                          <div class="inline-flex items-center gap-1">
+                          <div class="inline-flex items-center gap-1" (click)="$event.stopPropagation()">
+                            <button
+                              (click)="openEditDrawer(user)"
+                              title="Edit user & claims"
+                              class="p-1.5 rounded-lg text-slate-400 hover:text-sky-400 hover:bg-slate-800 transition-colors"
+                            >
+                              <lucide-icon [img]="Pencil" [size]="15" aria-hidden="true"></lucide-icon>
+                            </button>
                             <button
                               (click)="toggleUserDisabled(user)"
                               [title]="user.disabled ? 'Enable account' : 'Disable account'"
@@ -298,7 +317,7 @@ type AuthTab = 'users' | 'providers';
             </div>
           </div>
         </div>
-      } @else {
+      } @else if (activeTab() === 'providers') {
         <!-- Firebase-style Sign-in Method Tab (Provider Table + Expandable Config) -->
         <div class="space-y-4">
           @if (providersLoading()) {
@@ -561,6 +580,69 @@ type AuthTab = 'users' | 'providers';
             </div>
           }
         </div>
+      } @else {
+        <!-- Settings Tab (Authorized Domains) -->
+        <div class="bg-slate-800 border border-slate-700 rounded-xl p-6 space-y-5">
+          <div>
+            <h3 class="text-base font-semibold text-slate-100">Authorized Domains</h3>
+            <p class="text-xs text-slate-400 mt-1">
+              Domains allowed for OAuth redirect flows and client SDK authentication requests.
+            </p>
+          </div>
+
+          @if (domainsError()) {
+            <div class="bg-red-950 border border-red-900 text-red-200 rounded-lg p-3 text-sm">
+              {{ domainsError() }}
+            </div>
+          }
+          @if (domainsSaved()) {
+            <div class="bg-emerald-950/70 border border-emerald-800 text-emerald-200 rounded-lg p-3 text-sm flex items-center gap-2">
+              <lucide-icon [img]="CheckCircle2" [size]="16" class="text-emerald-400" aria-hidden="true"></lucide-icon>
+              <span>Authorized domains saved.</span>
+            </div>
+          }
+
+          <form (submit)="addDomain($event)" class="flex items-center gap-2 max-w-md">
+            <input
+              type="text"
+              [(ngModel)]="newDomainInput"
+              name="newDomainInput"
+              placeholder="e.g. app.example.com"
+              class="flex-1 bg-slate-950 border border-slate-700 focus:border-sky-400 rounded-lg px-3 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none font-mono"
+            />
+            <button
+              type="submit"
+              class="bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold text-xs px-4 py-2.5 rounded-lg flex items-center gap-1.5 transition-colors"
+            >
+              <lucide-icon [img]="Plus" [size]="14" aria-hidden="true"></lucide-icon>
+              <span>Add Domain</span>
+            </button>
+          </form>
+
+          @if (domainsLoading()) {
+            <div class="text-sm text-slate-400">Loading authorized domains...</div>
+          } @else {
+            <div class="divide-y divide-slate-700/70 border border-slate-700 rounded-lg overflow-hidden bg-slate-900/50">
+              @for (domain of domains(); track domain) {
+                <div class="px-4 py-2.5 flex items-center justify-between text-sm">
+                  <span class="font-mono text-slate-200">{{ domain }}</span>
+                  <button
+                    type="button"
+                    (click)="removeDomain(domain)"
+                    class="text-slate-400 hover:text-red-400 p-1 rounded transition-colors"
+                    title="Remove domain"
+                  >
+                    <lucide-icon [img]="Trash2" [size]="14" aria-hidden="true"></lucide-icon>
+                  </button>
+                </div>
+              } @empty {
+                <div class="px-4 py-4 text-xs text-slate-400 text-center">
+                  No authorized domains configured.
+                </div>
+              }
+            </div>
+          }
+        </div>
       }
     </div>
 
@@ -767,6 +849,111 @@ type AuthTab = 'users' | 'providers';
         </div>
       </div>
     }
+
+    <!-- User Edit / Detail Drawer -->
+    @if (editTarget(); as target) {
+      <div class="fixed inset-0 z-50 bg-black/60 flex justify-end" (click)="editTarget.set(null)">
+        <div
+          class="bg-slate-900 border-l border-slate-700 w-full max-w-md h-full overflow-y-auto p-6 flex flex-col gap-5"
+          (click)="$event.stopPropagation()"
+        >
+          <div class="flex items-center justify-between border-b border-slate-800 pb-4">
+            <div>
+              <h3 class="text-base font-semibold text-slate-100">Edit User</h3>
+              <div class="text-xs font-mono text-slate-400 mt-0.5">{{ target.uid }}</div>
+            </div>
+            <button (click)="editTarget.set(null)" class="text-slate-400 hover:text-slate-200">
+              <lucide-icon [img]="X" [size]="18" aria-hidden="true"></lucide-icon>
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3 text-xs bg-slate-950 border border-slate-800 rounded-lg p-3">
+            <div>
+              <div class="text-slate-500">Created</div>
+              <div class="text-slate-200 mt-0.5">{{ formatTimestamp(target.created_at) }}</div>
+            </div>
+            <div>
+              <div class="text-slate-500">Last Sign-In</div>
+              <div class="text-slate-200 mt-0.5">
+                {{ target.last_sign_in_at ? formatTimestamp(target.last_sign_in_at) : 'Never' }}
+              </div>
+            </div>
+          </div>
+
+          @if (modalError()) {
+            <div class="bg-red-950 border border-red-900 text-red-200 rounded-lg p-2.5 text-xs">
+              {{ modalError() }}
+            </div>
+          }
+
+          <form (submit)="submitEditUser($event)" class="space-y-4 flex-1 flex flex-col">
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Display Name</label>
+              <input
+                type="text"
+                [(ngModel)]="editDisplayName"
+                name="editDisplayName"
+                placeholder="Jane Doe"
+                class="w-full bg-slate-950 border border-slate-700 focus:border-sky-400 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+              />
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Email</label>
+              <input
+                type="email"
+                [(ngModel)]="editEmail"
+                name="editEmail"
+                placeholder="user@example.com"
+                class="w-full bg-slate-950 border border-slate-700 focus:border-sky-400 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+              />
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Phone Number</label>
+              <input
+                type="tel"
+                [(ngModel)]="editPhone"
+                name="editPhone"
+                placeholder="+15550100"
+                class="w-full bg-slate-950 border border-slate-700 focus:border-sky-400 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+              />
+            </div>
+
+            <div class="flex-1 flex flex-col">
+              <label class="block text-xs font-medium text-slate-300 mb-1">Custom Claims (JSON)</label>
+              <textarea
+                rows="6"
+                [(ngModel)]="editCustomClaimsJson"
+                name="editCustomClaimsJson"
+                placeholder='{"role": "admin"}'
+                class="w-full bg-slate-950 border border-slate-700 focus:border-sky-400 rounded-lg px-3 py-2 text-xs font-mono text-sky-300 outline-none"
+              ></textarea>
+              <p class="text-[11px] text-slate-500 mt-1">
+                JSON object embedded into the user's Firebase ID token claims.
+              </p>
+            </div>
+
+            <div class="flex justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                (click)="editTarget.set(null)"
+                class="px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                [disabled]="modalSubmitting()"
+                class="bg-sky-400 hover:bg-sky-300 disabled:opacity-50 text-slate-950 font-semibold text-xs px-4 py-2 rounded-lg"
+              >
+                {{ modalSubmitting() ? 'Saving...' : 'Save Changes' }}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    }
   `,
 })
 export class AuthPanelComponent {
@@ -793,6 +980,7 @@ export class AuthPanelComponent {
   readonly ChevronRight = ChevronRight;
   readonly Lock = Lock;
   readonly Pencil = Pencil;
+  readonly Settings = Settings;
   readonly ChevronDown = ChevronDown;
 
   expandedProvider = signal<'email' | 'google' | 'phone' | null>('email');
@@ -835,8 +1023,20 @@ export class AuthPanelComponent {
   resetTarget = signal<AppUserRecord | null>(null);
   resetPasswordValue = '';
   deleteTarget = signal<AppUserRecord | null>(null);
+  editTarget = signal<AppUserRecord | null>(null);
+  editDisplayName = '';
+  editEmail = '';
+  editPhone = '';
+  editCustomClaimsJson = '{}';
   modalSubmitting = signal(false);
   modalError = signal('');
+
+  // Authorized Domains state
+  domains = signal<string[]>([]);
+  domainsLoading = signal(false);
+  domainsSaved = signal(false);
+  domainsError = signal('');
+  newDomainInput = '';
 
   constructor() {
     effect(
@@ -846,6 +1046,7 @@ export class AuthPanelComponent {
           this.page.set(1);
           this.loadUsers();
           this.loadProviders();
+          this.loadDomains();
         }
       },
       { allowSignalWrites: true },
@@ -1110,6 +1311,116 @@ export class AuthPanelComponent {
         error: (err) => {
           this.modalSubmitting.set(false);
           this.modalError.set(err.error?.error || 'Failed to delete user');
+        },
+      });
+  }
+
+  openEditDrawer(user: AppUserRecord) {
+    this.editDisplayName = user.display_name || '';
+    this.editEmail = user.email || '';
+    this.editPhone = user.phone || '';
+    this.editCustomClaimsJson = JSON.stringify(user.custom_claims || {}, null, 2);
+    this.modalError.set('');
+    this.editTarget.set(user);
+  }
+
+  submitEditUser(event: Event) {
+    event.preventDefault();
+    const pid = this.projectId();
+    const target = this.editTarget();
+    if (!pid || !target) return;
+
+    let parsedClaims: Record<string, unknown>;
+    try {
+      const val = JSON.parse(this.editCustomClaimsJson.trim() || '{}');
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        this.modalError.set('Custom claims must be a JSON object.');
+        return;
+      }
+      parsedClaims = val as Record<string, unknown>;
+    } catch {
+      this.modalError.set('Invalid JSON in Custom Claims.');
+      return;
+    }
+
+    this.modalSubmitting.set(true);
+    this.modalError.set('');
+
+    this.http
+      .patch<AppUserRecord>(
+        `/api/apps/${encodeURIComponent(pid)}/auth/users/${encodeURIComponent(target.uid)}`,
+        {
+          display_name: this.editDisplayName,
+          email: this.editEmail,
+          phone: this.editPhone,
+          custom_claims: parsedClaims,
+        },
+      )
+      .subscribe({
+        next: (updated) => {
+          this.modalSubmitting.set(false);
+          this.editTarget.set(null);
+          this.users.update((list) => list.map((u) => (u.uid === updated.uid ? updated : u)));
+        },
+        error: (err) => {
+          this.modalSubmitting.set(false);
+          this.modalError.set(err.error?.error || 'Failed to update user');
+        },
+      });
+  }
+
+  loadDomains() {
+    const pid = this.projectId();
+    if (!pid) return;
+    this.domainsLoading.set(true);
+    this.domainsError.set('');
+    this.domainsSaved.set(false);
+
+    this.http
+      .get<{ domains: string[] }>(`/api/apps/${encodeURIComponent(pid)}/auth/domains`)
+      .subscribe({
+        next: (res) => {
+          this.domains.set(res.domains);
+          this.domainsLoading.set(false);
+        },
+        error: (err) => {
+          this.domainsLoading.set(false);
+          this.domainsError.set(err.error?.error || 'Failed to load authorized domains');
+        },
+      });
+  }
+
+  addDomain(event: Event) {
+    event.preventDefault();
+    const domain = this.newDomainInput.trim().toLowerCase();
+    if (!domain) return;
+    const updated = Array.from(new Set([...this.domains(), domain]));
+    this.newDomainInput = '';
+    this.saveDomains(updated);
+  }
+
+  removeDomain(domain: string) {
+    const updated = this.domains().filter((d) => d !== domain);
+    this.saveDomains(updated);
+  }
+
+  private saveDomains(list: string[]) {
+    const pid = this.projectId();
+    if (!pid) return;
+    this.domainsError.set('');
+    this.domainsSaved.set(false);
+
+    this.http
+      .put<{ domains: string[] }>(`/api/apps/${encodeURIComponent(pid)}/auth/domains`, {
+        domains: list,
+      })
+      .subscribe({
+        next: (res) => {
+          this.domains.set(res.domains);
+          this.domainsSaved.set(true);
+        },
+        error: (err) => {
+          this.domainsError.set(err.error?.error || 'Failed to save authorized domains');
         },
       });
   }
