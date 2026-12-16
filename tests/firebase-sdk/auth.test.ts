@@ -99,8 +99,8 @@ describe('Firebase JS SDK compatibility (firebase/auth)', () => {
       { env: baseEnv, stdio: 'pipe' },
     );
 
-    consoleProc = spawn(consoleBin, [], { env: baseEnv, stdio: 'pipe' });
-    authProc = spawn(authBin, [], { env: baseEnv, stdio: 'pipe' });
+    consoleProc = spawn(consoleBin, [], { env: baseEnv, stdio: 'inherit' });
+    authProc = spawn(authBin, [], { env: baseEnv, stdio: 'inherit' });
 
     await waitForPort('127.0.0.1', consolePort);
     await waitForPort('127.0.0.1', authPort);
