@@ -174,10 +174,10 @@ impl AdminStore {
         }
 
         let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),

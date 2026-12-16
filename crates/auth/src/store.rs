@@ -98,10 +98,10 @@ impl AuthStore {
         let db_path = data_dir.join("flamebaze.db");
 
         let conn = Connection::open(&db_path)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -257,11 +257,20 @@ impl AuthStore {
         }
 
         if version < 5 {
+            if !has_column(&conn, "users", "custom_claims")? {
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN custom_claims TEXT NOT NULL DEFAULT '{}';",
+                    [],
+                )?;
+            }
+            if !has_column(&conn, "app_oauth_configs", "email_password_enabled")? {
+                conn.execute(
+                    "ALTER TABLE app_oauth_configs ADD COLUMN email_password_enabled INTEGER NOT NULL DEFAULT 1;",
+                    [],
+                )?;
+            }
             conn.execute_batch(
-                "ALTER TABLE users ADD COLUMN custom_claims TEXT NOT NULL DEFAULT '{}';
-                ALTER TABLE app_oauth_configs ADD COLUMN email_password_enabled INTEGER NOT NULL DEFAULT 1;
-
-                CREATE TABLE IF NOT EXISTS app_authorized_domains (
+                "CREATE TABLE IF NOT EXISTS app_authorized_domains (
                     app_id TEXT NOT NULL,
                     domain TEXT NOT NULL,
                     PRIMARY KEY (app_id, domain)
