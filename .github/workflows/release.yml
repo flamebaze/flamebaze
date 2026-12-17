@@ -73,38 +73,33 @@ jobs:
           path: dist/*
 
   build-macos-binaries:
-    name: Build macOS Binaries (${{ matrix.target }})
+    name: Build macOS Binaries
     needs: build-ui
     runs-on: macos-latest
-    strategy:
-      matrix:
-        target:
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: actions/download-artifact@v4
         with:
           name: angular-dist
           path: ui/dist/flamebaze-ui/browser
 
-      - name: Compile Release Binaries
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package Archives
+      - name: Compile & Package Release Binaries
         run: |
           mkdir -p dist
-          for bin in flamebaze-auth flamebaze-flamestore flamebaze-storage flamebaze-functions flamebaze-console; do
-            tar -czf dist/${bin}-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release ${bin}
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$target"
+            for bin in flamebaze-auth flamebaze-flamestore flamebaze-storage flamebaze-functions flamebaze-console; do
+              tar -czf "dist/${bin}-${target}.tar.gz" -C "target/${target}/release" "${bin}"
+            done
           done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: binaries-${{ matrix.target }}
+          name: binaries-macos
           path: dist/*
 
   build-windows-binaries:
@@ -142,6 +137,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-binaries, build-macos-binaries, build-windows-binaries]
+    if: ${{ !cancelled() && needs.build-binaries.result == 'success' && needs.build-windows-binaries.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
