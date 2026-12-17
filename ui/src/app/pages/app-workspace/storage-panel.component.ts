@@ -95,10 +95,13 @@ type StorageTab = 'files' | 'rules' | 'usage';
             <div class="text-xs text-slate-400">Storage Bucket</div>
             <div class="flex items-center gap-2 mt-0.5">
               <select
-                [ngModel]="activeBucket()"
+                [ngModel]="resolvedBucket()"
                 (ngModelChange)="selectBucket($event)"
-                class="bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-sm font-mono text-sky-400 focus:outline-none focus:border-sky-500"
+                class="min-w-[220px] bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-sm font-mono text-sky-400 focus:outline-none focus:border-sky-500"
               >
+                @if (resolvedBucket() && !hasBucket(resolvedBucket())) {
+                  <option [value]="resolvedBucket()">gs://{{ resolvedBucket() }}</option>
+                }
                 @for (b of buckets(); track b.name) {
                   <option [value]="b.name">gs://{{ b.name }}</option>
                 }
@@ -208,7 +211,7 @@ type StorageTab = 'files' | 'rules' | 'usage';
               (click)="navigatePrefix('')"
               class="font-mono text-sky-400 hover:text-sky-300 shrink-0"
             >
-              gs://{{ activeBucket() }}
+              gs://{{ resolvedBucket() }}
             </button>
             @for (crumb of breadcrumbs(); track crumb.prefix) {
               <lucide-icon [img]="ChevronRight" [size]="13" class="text-slate-600 shrink-0" aria-hidden="true"></lucide-icon>
@@ -529,13 +532,30 @@ export class StoragePanelComponent {
       const url = this.storageUrl();
       const pid = this.projectId();
       const def = this.defaultBucket();
-      if (url && pid) {
+      if (pid && !this.activeBucket()) {
         this.activeBucket.set(def || `${pid}.appspot.com`);
+      }
+      if (url && pid) {
+        if (!this.activeBucket()) {
+          this.activeBucket.set(def || `${pid}.appspot.com`);
+        }
         this.loadBuckets();
         this.loadRules();
         this.loadUsage();
       }
     });
+  }
+
+  resolvedBucket(): string {
+    return (
+      this.activeBucket() ||
+      this.defaultBucket() ||
+      (this.projectId() ? `${this.projectId()}.appspot.com` : '')
+    );
+  }
+
+  hasBucket(name: string): boolean {
+    return this.buckets().some((b) => b.name === name);
   }
 
   selectTab(tab: StorageTab) {
@@ -669,7 +689,7 @@ export class StoragePanelComponent {
   }
 
   loadObjects() {
-    const bucket = this.activeBucket();
+    const bucket = this.resolvedBucket();
     const url = this.storageUrl();
     if (!bucket || !url) return;
 
@@ -726,8 +746,13 @@ export class StoragePanelComponent {
     if (!files || files.length === 0) return;
 
     this.uploading.set(true);
-    const bucket = this.activeBucket();
+    const bucket = this.resolvedBucket();
     const url = this.storageUrl();
+    if (!bucket || !url) {
+      this.uploading.set(false);
+      this.errorMsg.set('Storage bucket or URL is not ready yet.');
+      return;
+    }
     let remaining = files.length;
 
     Array.from(files).forEach((file) => {
@@ -761,9 +786,10 @@ export class StoragePanelComponent {
 
   createFolder() {
     const name = this.newFolderName.trim().replace(/^\/+|\/+$/g, '');
-    if (!name) return;
+    const bucket = this.resolvedBucket();
+    if (!name || !bucket) return;
     const folderKey = `${this.currentPrefix()}${name}/`;
-    const uploadUrl = `${this.storageUrl()}/v0/b/${encodeURIComponent(this.activeBucket())}/o?uploadType=media&name=${encodeURIComponent(folderKey)}`;
+    const uploadUrl = `${this.storageUrl()}/v0/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(folderKey)}`;
     this.http.post(uploadUrl, new Blob([]), { headers: { 'Content-Type': 'application/x-directory' } }).subscribe({
       next: () => {
         this.newFolderName = '';
